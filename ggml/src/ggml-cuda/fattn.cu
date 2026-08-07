@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-mma-rdna4.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn-wmma-f16.cuh"
@@ -595,7 +596,14 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_WMMA_F16:
-            ggml_cuda_flash_attn_ext_wmma_f16(ctx, dst);
+            // P1 scaffold: GGML_RDNA4_NATIVE_FA=1 redirects the WMMA path to the
+            // native RDNA4 kernel (fattn-mma-rdna4.cuh) for instant A/B without
+            // rebuilds. Default = rocWMMA (prod).
+            if (getenv("GGML_RDNA4_NATIVE_FA") != nullptr) {
+                ggml_cuda_flash_attn_ext_mma_f16_rdna4(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_wmma_f16(ctx, dst);
+            }
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
