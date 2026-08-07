@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-mma-rdna4.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -521,6 +522,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+    // RDNA4 native FA: enable MMA F16 for head_dim=256 regardless of batch size.
+    // The stock WMMA path above requires gqa_ratio_eff > 64 (multi-request), but
+    // the native kernel (fattn-mma-rdna4.cuh) has occupancy-optimized configs that
+    // outperform rocWMMA even at single-request. GGML_RDNA4_NATIVE_FA=1 activates it.
+    if (getenv("GGML_RDNA4_NATIVE_FA") != nullptr && GGML_CUDA_CC_IS_RDNA4(cc)) {
+        if (Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[0] != 40 && Q->ne[0] != 72) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+    }
+
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
@@ -584,7 +595,14 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            // RDNA4 native FA: GGML_RDNA4_NATIVE_FA=1 uses occupancy-optimized
+            // kernel (fattn-mma-rdna4.cuh) with q8_0 in-kernel dequant support.
+            // Falls through to stock MMA F16 when env var not set.
+            if (getenv("GGML_RDNA4_NATIVE_FA") != nullptr && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+                ggml_cuda_flash_attn_ext_mma_f16_rdna4(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+            }
             break;
     }
 }
