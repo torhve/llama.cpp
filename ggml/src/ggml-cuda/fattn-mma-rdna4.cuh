@@ -33,62 +33,58 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
 // kernel pays an LDS store/reload + 2 __syncthreads per N-block here.
 // ============================================================================
 
-static void ggml_cuda_flash_attn_ext_mma_f16_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+// Templated ncols dispatcher — type_K/type_V must be compile-time ggml_type literals.
+template<ggml_type TK, ggml_type TV>
+static void ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
-    const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
-    // P1 q8_0 in-kernel dequant path: DKQ=DV=256 (Qwen3.6 class) with q8_0 KV.
-    // Shape gates are intentionally conservative: anything outside the instantiated
-    // cases falls back to the base native kernel (f16 pre-convert path), which is
-    // always correct.
-    const bool q8_ok = K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
-                       Q->ne[0] == 256 && V->ne[0] == 256;
-    if (!q8_ok) {
-        ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
-        return;
-    }
-
-    // Mirror the ncols selection of ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2
-    // (fattn.cu) restricted to the 256/256 instantiations we compiled.
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
     bool use_gqa_opt = mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
-    for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
-            continue;
-        }
+    for (const ggml_tensor * t : {Q, K, mask}) {
+        if (t == nullptr || ggml_is_quantized(t->type)) continue;
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
-            if (t->nb[i] % 16 != 0) {
-                use_gqa_opt = false;
-                break;
-            }
+            if (t->nb[i] % 16 != 0) { use_gqa_opt = false; break; }
         }
     }
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
+    const bool force_ncols1_4 = getenv("GGML_RDNA4_NCOLS1") != nullptr;
 
-    if (use_gqa_opt && gqa_ratio > 4) { // ncols2 = 8 (prefill path for our models)
-        // Experiment (2026-08-07): GGML_RDNA4_NCOLS1=4 forces the (4,8) tile
-        // (ncols=32, 3 blocks/SM smem config) for all prefill sizes.
-        const bool force_ncols1_4 = getenv("GGML_RDNA4_NCOLS1") != nullptr;
-        if (Q->ne[1] <= 2)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8, true>(ctx, dst); return; }
-        else if (Q->ne[1] <= 4) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, true>(ctx, dst); return; }
-        else if (force_ncols1_4) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, true>(ctx, dst); return; }
-        else                    { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  8, true>(ctx, dst); return; }
+    if (use_gqa_opt && gqa_ratio > 4) {
+        if (Q->ne[1] <= 2)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8, TK, TV>(ctx, dst); return; }
+        else if (Q->ne[1] <= 4) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
+        else if (force_ncols1_4) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
+        else                    { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  8, TK, TV>(ctx, dst); return; }
     }
+    if (use_gqa_opt && gqa_ratio > 1) { ggml_cuda_flash_attn_ext_mma_f16(ctx, dst); return; }
+    if (Q->ne[1] <= 16) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16,  1, TK, TV>(ctx, dst); return; }
+    ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+}
 
-    if (use_gqa_opt && gqa_ratio > 1) {
-        // ncols2 = 4 / 2 not instantiated for q8_0 yet -> base path (correct, pre-convert)
+static void ggml_cuda_flash_attn_ext_mma_f16_rdna4(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    // Shape gate: DKQ=DV=256 required for all in-kernel dequant paths.
+    if (Q->ne[0] != 256 || V->ne[0] != 256) {
         ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
         return;
     }
 
-    // ncols2 = 1 path: decode (ne[1]=1) and small batches -> (16,1); larger -> base.
-    if (Q->ne[1] <= 16) {
-        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16,  1, true>(ctx, dst);
-        return;
+    // Dispatch by KV type — each case passes compile-time literal to template.
+    // Dispatch by KV type — each case passes compile-time ggml_type literals.
+    switch (K->type) {
+        case GGML_TYPE_Q8_0:
+            if (V->type == GGML_TYPE_Q8_0) { ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return; }
+            break;
+        case GGML_TYPE_Q4_0:
+            if (V->type == GGML_TYPE_Q4_0) { ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst); return; }
+            break;
+        default: break;
     }
 
     ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
