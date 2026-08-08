@@ -80,6 +80,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_rdna4(ggml_backend_cuda_context & c
     switch (K->type) {
         case GGML_TYPE_Q8_0:
             if (V->type == GGML_TYPE_Q8_0) { ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return; }
+            if (V->type == GGML_TYPE_Q5_1) { ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch<GGML_TYPE_Q8_0, GGML_TYPE_Q5_1>(ctx, dst); return; }
             break;
         case GGML_TYPE_Q4_0:
             if (V->type == GGML_TYPE_Q4_0) { ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst); return; }

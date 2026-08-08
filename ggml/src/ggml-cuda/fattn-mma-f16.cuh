@@ -545,6 +545,56 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q4(
     }
 }
 
+// q5_1 loader: block_q5_1 = {half d; half m; uint8 qh[4]; uint8 qs[16]} = 24B, QK5_1 = 32 elems.
+// Dequant (dequantize_row_q5_1): qh read as uint32 LE. For j in 0..15:
+//   elem j    = (qs[j] & 0x0F) | (((qh >> j) << 4) & 0x10)
+//   elem j+16 = (qs[j] >> 4)    | ((qh >> (j+12))     & 0x10)
+//   value = elem * d + m
+// qh loaded as 2 x uint16 (24B block bases are only 2-aligned-safe, avoid 4B assumptions).
+// Same LDS tile layout as f16/q8_0/q4_0 loaders (16 half2 per 32-elem block).
+template<int stride_tile, int nwarps, int nbatch_fa, bool oob_check>
+static __device__ __forceinline__ void flash_attn_ext_f16_load_tile_q5(
+        const uint8_t * const __restrict__ KV, half2 * const __restrict__ tile_KV,
+        const int D2, const int stride_bytes, const int i_sup) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nthreads  = warp_size * nwarps;
+    const int nblocks = D2 / 16;               // q5_1 blocks per token row (16 half2 per block)
+    const int total   = nbatch_fa * nblocks;   // total block-units
+    const int tid     = threadIdx.x + threadIdx.y * warp_size;
+
+    const half2 zero = {0.0f, 0.0f};
+#pragma unroll
+    for (int u = tid; u < total; u += nthreads) {
+        const int i = u / nblocks;             // token
+        const int b = u % nblocks;             // block within token
+        half qvals[32];
+        if (!oob_check || i < i_sup) {
+            const uint8_t * kb = KV + int64_t(i)*stride_bytes + b*24;
+            const float d = __half2float(*(const __half *) kb);            // half d at +0
+            const float m = __half2float(*(const __half *) (kb + 2));      // half m at +2
+            const uint32_t qh = (uint32_t) *(const uint16_t *) (kb + 4) |
+                                ((uint32_t) *(const uint16_t *) (kb + 6) << 16); // qh at +4
+            const uint8_t * qs = kb + 8;      // qs at +8
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int xh_0 = ((qh >> j) << 4) & 0x10;
+                const int xh_1 = (qh >> (j + 12)) & 0x10;
+                qvals[j]      = __float2half((float)((qs[j] & 0x0F) | xh_0) * d + m);
+                qvals[j + 16] = __float2half((float)((qs[j] >> 4)    | xh_1) * d + m);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                qvals[j] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            tile_KV[i*stride_tile + b*16 + j] = make_half2(qvals[2*j], qvals[2*j+1]);
+        }
+    }
+}
+
 
 template<int ncols1, int nwarps, int nbatch_fa, bool use_cp_async, bool oob_check>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
@@ -1105,6 +1155,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             } else if constexpr (type_V == GGML_TYPE_Q4_0) {
                 // raw q4_0 VRAM -> dequant -> f16 LDS tile
                 flash_attn_ext_f16_load_tile_q4<stride_tile_V, nwarps, nbatch_fa, oob_check>
+                    ((const uint8_t *) V_h2 + int64_t(k_VKQ_0)*stride_V, tile_V, i0_diff/2, stride_V, k_VKQ_sup);
+                __syncthreads();
+            } else if constexpr (type_V == GGML_TYPE_Q5_1) {
+                // raw q5_1 VRAM -> dequant -> f16 LDS tile
+                flash_attn_ext_f16_load_tile_q5<stride_tile_V, nwarps, nbatch_fa, oob_check>
                     ((const uint8_t *) V_h2 + int64_t(k_VKQ_0)*stride_V, tile_V, i0_diff/2, stride_V, k_VKQ_sup);
                 __syncthreads();
             } else {
@@ -2198,6 +2253,11 @@ extern DECL_FATTN_MMA_F16_CASE_KV(256, 256,  2,  8, GGML_TYPE_Q4_0, GGML_TYPE_Q4
 extern DECL_FATTN_MMA_F16_CASE_KV(256, 256,  4,  8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE_KV(256, 256,  8,  8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
 extern DECL_FATTN_MMA_F16_CASE_KV(256, 256, 16,  1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
+// mixed q8_0 K + q5_1 V (RDNA4 native in-kernel dequant):
+extern DECL_FATTN_MMA_F16_CASE_KV(256, 256,  2,  8, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
+extern DECL_FATTN_MMA_F16_CASE_KV(256, 256,  4,  8, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
+extern DECL_FATTN_MMA_F16_CASE_KV(256, 256,  8,  8, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
+extern DECL_FATTN_MMA_F16_CASE_KV(256, 256, 16,  1, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
 
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 64,  64,  16)
 DECL_FATTN_MMA_F16_CASE_ALL_NCOLS2( 80,  80,  16)

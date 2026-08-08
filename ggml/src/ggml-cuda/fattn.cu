@@ -441,12 +441,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
 #ifndef GGML_CUDA_FA_ALL_QUANTS
-    if (K->type != V->type) {
+    // RDNA4 native FA: allow mixed K/V quant types (e.g. q8_0 K + q5_1 V) when
+    // the in-kernel dequant path is active. VEC is unreachable on RDNA4, so the
+    // missing mixed-type vec instances are not a link risk. GGML_CUDA_FA_ALL_QUANTS
+    // still enables this for all GPUs (requires all vec instances compiled).
+    if (K->type != V->type && !(getenv("GGML_RDNA4_NATIVE_FA") != nullptr && GGML_CUDA_CC_IS_RDNA4(cc))) {
         return BEST_FATTN_KERNEL_NONE;
     }
 #endif // GGML_CUDA_FA_ALL_QUANTS
 
-    if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
+    if (!(getenv("GGML_RDNA4_NATIVE_FA") != nullptr && GGML_CUDA_CC_IS_RDNA4(cc)) &&
+        (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type))) {
         return BEST_FATTN_KERNEL_NONE;
     }
 
