@@ -51,13 +51,20 @@ static void ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch(ggml_backend_cuda_co
     }
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
-    const bool force_ncols1_4 = getenv("GGML_RDNA4_NCOLS1") != nullptr;
+    // 9.2.1 sweep 2026-08-09 (6 depths, q8_0/q8_0 KV, 27B Q4_K_XL, -r 3):
+    //   d4096 556.36 vs 555.81 (tie)
+    //   d8192 +5.3% | d16384 +6.5% | d32768 +11.6% | d65536 +20.3% | d98304 +21.3%
+    // (4,8) 3-block wins at EVERY depth >= 8K. No crossover — occupancy dominates
+    // even at shallow context. Plan hypothesis ((8,8) wins shallow) REFUTED.
+    // (4,8) is the unconditional default; GGML_RDNA4_NCOLS1=8 forces (8,8) for A/B.
+    const char * ncols1_env = getenv("GGML_RDNA4_NCOLS1");
+    const bool force_ncols1_8 = ncols1_env != nullptr && strcmp(ncols1_env, "8") == 0;
 
     if (use_gqa_opt && gqa_ratio > 4) {
         if (Q->ne[1] <= 2)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8, TK, TV>(ctx, dst); return; }
         else if (Q->ne[1] <= 4) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
-        else if (force_ncols1_4) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
-        else                    { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  8, TK, TV>(ctx, dst); return; }
+        else if (force_ncols1_8) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  8, TK, TV>(ctx, dst); return; }
+        else                    { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
     }
     if (use_gqa_opt && gqa_ratio > 1) { ggml_cuda_flash_attn_ext_mma_f16(ctx, dst); return; }
     if (Q->ne[1] <= 16) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16,  1, TK, TV>(ctx, dst); return; }
