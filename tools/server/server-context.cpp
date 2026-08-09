@@ -1039,6 +1039,19 @@ private:
                 auto cparams_dft = common_context_params_to_llama(params_dft);
                 if (spec_mtp) {
                     cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+                    // MTP draft uses the target's (possibly fit-reduced) n_ctx at runtime.
+                    // Estimate with the same n_ctx to avoid over-reserving fit_params_target.
+                    {
+                        auto mparams_tgt = common_model_params_to_llama(params_base);
+                        auto cparams_tgt = common_context_params_to_llama(params_base);
+                        common_fit_params(params_dft.model.path.c_str(), &mparams_tgt, &cparams_tgt,
+                            params_base.tensor_split,
+                            params_base.tensor_buft_overrides.data(),
+                            params_base.fit_params_target.data(),
+                            params_base.fit_params_min_ctx,
+                            GGML_LOG_LEVEL_ERROR);
+                        cparams_dft.n_ctx = cparams_tgt.n_ctx;
+                    }
                 }
                 cparams_dft.n_rs_seq = 0;
 

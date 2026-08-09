@@ -570,10 +570,24 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
-        case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
-            break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            // The RDNA4 native kernel (fattn-mma-rdna4.cuh) dequants
+            // q8_0/q4_0/q5_1 KV in-kernel: launch passes need_f16 = type==F16,
+            // so the f16 conversion buffers are never touched. Only skip the
+            // reservation when that in-kernel path will actually run; every
+            // other MMA_F16 fallback (stock mma_f16) pre-converts and needs
+            // the buffers.
+            const ggml_tensor * Q = dst->src[0];
+            const auto & di = ggml_cuda_info().devices[device];
+            const bool rdna4_native_in_kernel =
+                getenv("GGML_RDNA4_NATIVE_FA") != nullptr &&
+                GGML_CUDA_CC_IS_RDNA4(di.cc) &&
+                Q->ne[0] == 256 && V->ne[0] == 256 &&
+                ((K->type == GGML_TYPE_Q8_0 && (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q5_1)) ||
+                 (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0));
+            need_f16_K = !rdna4_native_in_kernel;
+            need_f16_V = !rdna4_native_in_kernel;
+        } break;
         case BEST_FATTN_KERNEL_VEC:
             need_f16_K = K->type == GGML_TYPE_F32;
             need_f16_V = V->type == GGML_TYPE_F32;
