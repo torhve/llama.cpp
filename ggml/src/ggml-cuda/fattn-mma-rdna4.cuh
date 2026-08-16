@@ -63,11 +63,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_rdna4_dispatch(ggml_backend_cuda_co
     const bool force_ncols1_2  = ncols1_env != nullptr && strcmp(ncols1_env, "2") == 0;
 
     if (use_gqa_opt && gqa_ratio > 4) {
-        if (Q->ne[1] <= 2)      { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8, TK, TV>(ctx, dst); return; }
-        else if (force_ncols1_2) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8, TK, TV>(ctx, dst); return; }
-        else if (Q->ne[1] <= 4) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
-        else if (force_ncols1_8) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  8, TK, TV>(ctx, dst); return; }
-        else                    { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
+        // MTP/SPC verify batches (n_q = n_draft+1, prod n_max=3 -> n_q=4) MUST produce
+        // bit-identical logits to decode (n_q = 1): same tile config = same accumulation.
+        // Unify ALL n_q <= 16 on (2,8) (the decode config). Was: n_q<=2 -> (2,8),
+        // n_q 3..16 -> (4,8) — divergent, unsound MTP acceptance.
+        if (Q->ne[1] <= 16)             { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8, TK, TV>(ctx, dst); return; }
+        else if (force_ncols1_2)        { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2,  8, TK, TV>(ctx, dst); return; }
+        else if (force_ncols1_8)        { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8,  8, TK, TV>(ctx, dst); return; }
+        else                            { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4,  8, TK, TV>(ctx, dst); return; }
     }
     if (use_gqa_opt && gqa_ratio > 1) { ggml_cuda_flash_attn_ext_mma_f16(ctx, dst); return; }
     if (Q->ne[1] <= 16) { ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 16,  1, TK, TV>(ctx, dst); return; }
